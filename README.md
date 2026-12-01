@@ -84,6 +84,8 @@ VM에서 github.com에 접속할 수 없으면 작업 PC에서 복사합니다:
 | `BUILDER` | 설치된 것(docker 우선) | `docker` 또는 `podman` |
 | `MCP_IMAGE` | `nifipilot-plus:0.1.0` | 이미지 이름과 태그 |
 | `NIFI_PASSWORD` | (질문) | 비밀번호를 환경변수로 줄 때 |
+| `NIFI_PUBLIC_HOST` | EC2 퍼블릭 IP(메타데이터에서 자동) | 브라우저에서 쓰는 퍼블릭 IP나 도메인. NiFi 허용 Host에 추가됨 |
+| `INGRESS` | `1` | `0`이면 Ingress를 적용하지 않음 |
 
 **소스를 바꿔 다시 빌드할 때**: `./scripts/build-on-vm.sh` 후 `sudo k3s kubectl -n nifi rollout restart deploy/nifi`. 같은 태그를 쓰므로 Pod를 다시 만들어야 새 이미지가 적용됩니다(NiFi도 함께 재시작됩니다).
 
@@ -112,7 +114,17 @@ Apple Silicon에서 amd64를 빌드하면 에뮬레이션이라 느립니다. �
 
 ### 접속
 
-NiFi UI와 MCP 엔드포인트는 클러스터 안에서만 열려 있습니다. VM에서 port-forward하고, 작업 PC에서 SSH 터널로 가져옵니다.
+| 대상 | 방법 | 주소 |
+|---|---|---|
+| NiFi UI (인터넷) | Ingress (Traefik, 443) | `https://<퍼블릭 IP>/nifi` — 보안 그룹에서 443 허용 필요, 아래 "퍼블릭 IP로 접속" 참고 |
+| NiFi UI (터널) | port-forward + SSH 터널 | `https://localhost:8443/nifi` |
+| MCP 엔드포인트 | port-forward + SSH 터널 (외부 노출 안 함) | `http://localhost:8000/mcp` |
+
+계정은 `admin`, 비밀번호는 `deploy.sh`에서 정한 값입니다. 두 방법 모두 자체 서명 인증서 경고가 나옵니다.
+
+#### port-forward와 SSH 터널
+
+VM에서 port-forward하고, 작업 PC에서 SSH 터널로 가져옵니다.
 
 ```bash
 # VM (각각 별도 터미널)
@@ -130,6 +142,19 @@ ssh -N -L 8443:localhost:8443 -L 8000:localhost:8000 <user>@<vm-ip>
 ```bash
 claude mcp add --transport http nifi http://localhost:8000/mcp
 ```
+
+#### 퍼블릭 IP로 접속 (Ingress)
+
+`deploy.sh`는 k3s에 기본 포함된 Traefik에 Ingress(`manifests/nifi-ingress.yaml`)도 적용합니다. 접속 주소는 다음과 같습니다.
+
+- NiFi UI: `https://<퍼블릭 IP>/nifi`
+- 자체 서명 인증서라 브라우저 경고가 나옵니다.
+- `http://`로 접속하면 `https://`로 리다이렉트됩니다. NiFi 로그인은 HTTPS에서만 됩니다.
+
+필요한 조건:
+- **AWS 보안 그룹에 인바운드 TCP 443(리다이렉트를 쓰려면 80도)을 추가**하세요. 소스는 접속할 PC의 IP(`x.x.x.x/32`)로 제한하는 것을 권장합니다.
+- NiFi는 `Host` 헤더를 검사합니다. `deploy.sh`가 EC2 메타데이터에서 퍼블릭 IP를 읽어 `NIFI_WEB_PROXY_HOST`에 추가합니다. 도메인을 쓰거나 Elastic IP가 아닌 IP가 재시작 후 바뀌면 `NIFI_PUBLIC_HOST=<IP 또는 도메인>`을 주고 `deploy.sh`를 다시 실행하세요. 그렇지 않으면 400 `Invalid host header`가 납니다.
+- MCP 엔드포인트는 노출하지 않습니다. 위의 port-forward와 SSH 터널을 쓰세요.
 
 ## 설정
 
@@ -151,16 +176,99 @@ sudo k3s kubectl -n nifi set env deploy/nifi -c mcp MCP_MODE=readonly  # 다시 
 
 > `set env`를 쓰면 NiFi도 함께 재시작됩니다(같은 Pod). `full` 모드는 에이전트가 플로우를 삭제·수정할 수 있으므로, 먼저 `MCP_DRY_RUN=true`로 확인하세요.
 
-## 운영
+## 배포 상태 확인
+
+아래 예시는 `K` 변수를 씁니다. RHEL/Rocky/Amazon Linux는 sudo가 `/usr/local/bin`을 찾지 못하므로 k3s를 절대 경로로 씁니다(`sudo k3s ...`가 되는 환경이면 그대로 써도 됩니다).
 
 ```bash
-K="sudo k3s kubectl -n nifi"
-$K get pods                                   # 상태 (READY 2/2 가 정상)
+K="sudo /usr/local/bin/k3s kubectl -n nifi"
+```
+
+### 한 번에 보기
+
+```bash
+$K get pods,pvc,svc,ingress -o wide
+```
+
+### Pod
+
+```bash
+$K get pods -o wide        # READY 2/2, STATUS Running 이 정상 (nifi + mcp 컨테이너)
+$K describe pod -l app=nifi   # 기동이 안 될 때: 맨 아래 Events 확인
+$K get events --sort-by=.lastTimestamp | tail -20
+```
+
+```
+NAME                    READY   STATUS    RESTARTS   AGE
+nifi-799d5b477f-6ch8b   2/2     Running   0          2m39s
+```
+
+첫 기동은 수 분 걸립니다. 그동안 `READY 1/2`나 `0/2`로 보이는 것은 정상입니다(startupProbe가 최대 10분 대기).
+
+### PVC (데이터 볼륨)
+
+```bash
+$K get pvc
+sudo /usr/local/bin/k3s kubectl get pv               # 실제 볼륨
+sudo /usr/local/bin/k3s kubectl get storageclass     # local-path (default) 가 있어야 함
+```
+
+```
+NAME        STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS
+nifi-data   Bound    pvc-20eae22e-3321-43de-9e10-a62b10bd72af   10Gi       RWO            local-path
+```
+
+`STATUS Bound`가 정상입니다. local-path 볼륨은 VM의 `/var/lib/rancher/k3s/storage/` 아래에 있습니다(`sudo sh -c 'du -sh /var/lib/rancher/k3s/storage/*_nifi_*'`로 사용량 확인).
+
+### Service와 Ingress
+
+```bash
+$K get svc
+$K get ingress
+$K describe ingress nifi                         # 경로(/nifi, /nifi-api ...)와 백엔드 확인
+$K get serverstransport,middleware               # Traefik 설정 (백엔드 TLS 검증 생략, HTTPS 리다이렉트)
+sudo /usr/local/bin/k3s kubectl -n kube-system get svc traefik   # Traefik이 80/443을 받는지
+```
+
+```
+NAME                 CLASS     HOSTS   ADDRESS      PORTS   AGE
+nifi                 traefik   *       10.0.8.192   80      2m41s
+nifi-http-redirect   traefik   *       10.0.8.192   80      2m41s
+```
+
+`ADDRESS`는 VM의 사설 IP입니다(퍼블릭 IP는 AWS가 이 주소로 연결합니다). `PORTS`가 80으로 보이는 것은 kubectl 표시 방식 때문이며, `nifi` Ingress는 443(`websecure`)에서 동작합니다.
+
+NiFi가 허용하는 Host(퍼블릭 IP가 들어 있어야 함):
+
+```bash
+$K exec deploy/nifi -c nifi -- grep nifi.web.proxy.host conf/nifi.properties
+```
+
+### Ingress 동작 확인 (VM에서)
+
+보안 그룹과 무관하게 VM 안에서 Traefik을 직접 호출해 봅니다.
+
+```bash
+IP=<퍼블릭 IP>
+curl -sk -o /dev/null -w '%{http_code}\n' --resolve $IP:443:127.0.0.1 https://$IP/nifi/   # 200
+curl -s  -o /dev/null -w '%{http_code} %{redirect_url}\n' --resolve $IP:80:127.0.0.1 http://$IP/nifi/   # 301 https://...
+```
+
+여기서 200인데 브라우저에서 접속이 안 되면 AWS 보안 그룹(인바운드 443/80)을 확인하세요.
+
+### 로그와 재시작
+
+```bash
 $K logs deploy/nifi -c nifi --tail 100        # NiFi 로그
 $K logs deploy/nifi -c mcp --tail 100         # MCP 서버 로그
 $K exec deploy/nifi -c mcp -- tail -n 20 /tmp/audit.log   # MCP 호출 감사 로그
 $K rollout restart deploy/nifi                # 재시작 (비밀번호 변경 후에도 필요)
+sudo /usr/local/bin/k3s kubectl -n kube-system logs deploy/traefik --tail 50   # Ingress 문제일 때
 ```
+
+전체 점검은 `KUBECTL="sudo /usr/local/bin/k3s kubectl" ./scripts/verify.sh`로 합니다.
+
+## 운영
 
 - **비밀번호 변경**: `NIFI_PASSWORD=<새 비밀번호> KUBECTL="sudo k3s kubectl" ./scripts/deploy.sh` 후 `rollout restart deploy/nifi`.
 - **NiFi 버전 변경**: `manifests/nifi-with-mcp.yaml`의 `apache/nifi:2.11.0`을 바꾸고 `deploy.sh`를 다시 실행합니다. 2.2.0과 2.11.0만 검증했습니다.
@@ -179,7 +287,9 @@ $K rollout restart deploy/nifi                # 재시작 (비밀번호 변경 �
 | 빌드 중 메모리 부족/느림 | 빌드는 NiFi를 올리기 전에 하세요(첫 설치). 이미 NiFi가 도는 VM이면 메모리 여유를 확인 |
 | `CreateContainerConfigError` | `kubectl describe pod`의 Events 확인. Secret `nifi-credentials`가 없으면 `deploy.sh`를 실행하지 않은 것 |
 | `nifi` 컨테이너가 `OOMKilled`로 반복 재시작 | VM 메모리 부족. 8GB 이상으로 올리거나 매니페스트의 `NIFI_JVM_HEAP_MAX`와 메모리 한도를 낮춤 |
-| 브라우저에서 `Invalid host header` / 400 | `localhost:8443` 이외의 주소로 접속함. 다른 주소를 쓰려면 `NIFI_WEB_PROXY_HOST`에 `host:port`를 추가 |
+| 브라우저에서 `Invalid host header` / 400 | 등록되지 않은 주소로 접속함. 퍼블릭 IP/도메인이면 `NIFI_PUBLIC_HOST=<값>`으로 `deploy.sh`를 다시 실행하고, 그 밖에는 `NIFI_WEB_PROXY_HOST`에 `host:port`를 추가 |
+| `https://<퍼블릭 IP>/nifi` 접속 시간 초과 | AWS 보안 그룹에 인바운드 443(80)이 없음. VM에서 `curl -sk --resolve <IP>:443:127.0.0.1 https://<IP>/nifi/`가 200이면 Ingress는 정상 |
+| `/nifi`가 404 (Traefik) | Ingress가 없음. `kubectl -n nifi get ingress` 확인, k3s를 `--disable traefik`으로 설치했다면 Traefik이 없음 |
 | PVC가 `Pending` | `sudo k3s kubectl get sc`에 `local-path`가 있는지, 디스크 여유가 있는지 확인 |
 | 첫 기동이 매우 느림 | 정상입니다. 이미지 다운로드와 초기화로 수 분 걸리며 startupProbe가 최대 10분 기다립니다 |
 | Pod 안에서 쓰기 오류(Red Hat, SELinux enforcing) | `k3s-selinux` 설치 여부와 `ausearch -m avc -ts recent` 확인 |
@@ -188,6 +298,7 @@ $K rollout restart deploy/nifi                # 재시작 (비밀번호 변경 �
 ## 보안 주의
 
 - MCP 엔드포인트(8000)에는 **인증이 없습니다.** Service는 ClusterIP이고, 접근은 port-forward와 SSH 터널로만 하세요. NodePort/Ingress/LoadBalancer로 노출하지 마세요.
+- Ingress로 NiFi UI가 인터넷에 열립니다. 보안 그룹의 443/80 소스를 필요한 IP로 제한하고, 충분히 긴 비밀번호를 쓰세요.
 - NiFi 비밀번호는 Secret에 저장되며 이 repo에는 없습니다. 스크립트가 임시 파일(권한 600)을 쓰고 끝나면 삭제합니다.
 - `.gitignore`가 `dist/`, `*.tar`, `.env`를 제외합니다.
 
@@ -196,6 +307,7 @@ $K rollout restart deploy/nifi                # 재시작 (비밀번호 변경 �
 | 경로 | 역할 |
 |---|---|
 | `manifests/nifi-with-mcp.yaml` | Namespace, PVC, Deployment(NiFi + MCP 사이드카), Service 2개 |
+| `manifests/nifi-ingress.yaml` | Traefik Ingress: `https://<퍼블릭 IP>/nifi`, HTTP→HTTPS 리다이렉트 (MCP는 노출 안 함) |
 | `scripts/bootstrap-on-vm.sh` | **VM에서** 빌드 + 배포 + 검증을 한 번에 (방법 A) |
 | `scripts/build-on-vm.sh` | **VM에서** nifipilot-plus를 clone·빌드(Docker/Podman)하고 k3s containerd에 임포트 |
 | `scripts/build-image.sh` | 작업 PC에서 사이드카 이미지를 빌드해 `dist/*.tar`로 저장 (방법 B) |
