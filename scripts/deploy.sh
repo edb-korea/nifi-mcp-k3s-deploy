@@ -27,7 +27,9 @@ fi
 
 # The image must already exist in k3s' containerd (scripts/build-on-vm.sh or push-image.sh),
 # otherwise the sidecar ends up in ErrImagePull. Skipped when k3s is not local.
-K3S_CTR="${K3S_CTR:-sudo k3s ctr}"
+# Absolute path: sudo's secure_path (RHEL/Rocky/AL) often omits /usr/local/bin, where k3s lives
+K3S_BIN="$(command -v k3s 2>/dev/null || echo /usr/local/bin/k3s)"
+K3S_CTR="${K3S_CTR:-sudo ${K3S_BIN} ctr}"
 if [ -n "${K3S_CTR_CHECK:-}" ] || command -v k3s >/dev/null 2>&1; then
   if ! ${K3S_CTR} images ls -q 2>/dev/null | grep -q "${MCP_IMAGE}"; then
     echo "WARNING: image ${MCP_IMAGE} is not imported into k3s yet (run scripts/build-on-vm.sh)." >&2

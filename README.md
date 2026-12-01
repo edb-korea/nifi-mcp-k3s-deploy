@@ -171,6 +171,7 @@ $K rollout restart deploy/nifi                # 재시작 (비밀번호 변경 �
 
 | 증상 | 원인과 조치 |
 |---|---|
+| `sudo: k3s: command not found` | RHEL/Rocky/Amazon Linux의 sudo `secure_path`에 k3s가 설치된 `/usr/local/bin`이 없음. 스크립트는 절대 경로를 자동으로 쓰지만, 직접 입력할 때는 `sudo /usr/local/bin/k3s kubectl ...`처럼 절대 경로를 쓰거나 `sudo visudo`로 `secure_path`에 `/usr/local/bin`을 추가하세요 |
 | `mcp` 컨테이너 `ErrImagePull` / `ImagePullBackOff` | 이미지가 containerd에 없음. `build-on-vm.sh`(또는 `push-image.sh`)를 다시 실행하고 `sudo k3s ctr images ls \| grep nifipilot-plus`로 확인 |
 | `exec format error` | VM과 이미지 아키텍처가 다름(방법 B). `uname -m`을 확인하고 `PLATFORM`을 맞춰 다시 빌드·전달하거나, VM에서 빌드하는 방법 A를 쓰세요 |
 | `build-on-vm.sh`: `permission denied ... docker.sock` | 현재 사용자가 docker 그룹이 아님. `sudo usermod -aG docker $USER` 후 다시 로그인하거나 `sudo ./scripts/build-on-vm.sh` |

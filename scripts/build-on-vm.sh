@@ -18,14 +18,16 @@
 #   WORKDIR         where the source is cloned (default ~/.cache/nifi-mcp-k3s)
 #   MCP_IMAGE       image name and tag  (default nifipilot-plus:0.1.0)
 #   BUILDER         docker | podman     (default: whichever is installed, docker first)
-#   K3S_CTR         command that reaches k3s' containerd (default "sudo k3s ctr")
+#   K3S_CTR         command that reaches k3s' containerd (default "sudo <path-to-k3s> ctr")
 set -euo pipefail
 
 REPO="${NIFIPILOT_REPO:-https://github.com/edb-korea/nifipilot-plus}"
 REF="${NIFIPILOT_REF:-main}"
 WORKDIR="${WORKDIR:-$HOME/.cache/nifi-mcp-k3s}"
 IMAGE="${MCP_IMAGE:-nifipilot-plus:0.1.0}"
-K3S_CTR="${K3S_CTR:-sudo k3s ctr}"
+# Absolute path: sudo's secure_path (RHEL/Rocky/AL) often omits /usr/local/bin, where k3s lives
+K3S_BIN="$(command -v k3s 2>/dev/null || echo /usr/local/bin/k3s)"
+K3S_CTR="${K3S_CTR:-sudo ${K3S_BIN} ctr}"
 BUILDER="${BUILDER:-}"
 
 command -v git >/dev/null 2>&1 || { echo "git is required (e.g. sudo dnf install -y git)." >&2; exit 1; }
