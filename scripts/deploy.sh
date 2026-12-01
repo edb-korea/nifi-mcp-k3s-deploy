@@ -19,6 +19,21 @@ TIMEOUT="${ROLLOUT_TIMEOUT:-15m}"
 if [ -z "${NIFI_PASSWORD:-}" ]; then
   read -r -s -p "NiFi password for '${USERNAME}' (min 12 chars): " NIFI_PASSWORD
   echo
+  read -r -s -p "Repeat password: " confirm
+  echo
+  if [ "${NIFI_PASSWORD}" != "${confirm}" ]; then
+    echo "Passwords do not match. Hidden input is easy to mistype - check the keyboard is in English mode." >&2
+    exit 1
+  fi
+  unset confirm
+fi
+# Reject broken input before it reaches kubectl, whose error message would print the password
+# bytes. A half-erased Hangul character from an IME is the usual cause (backspace on hidden
+# input removes one byte, not one character).
+if ! printf '%s' "${NIFI_PASSWORD}" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 \
+   || printf '%s' "${NIFI_PASSWORD}" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+  echo "The password contains invalid UTF-8 or control characters (Korean IME on? backspace?). Type it again in English mode." >&2
+  exit 1
 fi
 if [ "${#NIFI_PASSWORD}" -lt 12 ]; then
   echo "NiFi requires a password of at least 12 characters." >&2
