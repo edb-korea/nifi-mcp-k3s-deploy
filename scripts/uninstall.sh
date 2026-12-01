@@ -14,6 +14,8 @@ if [ "${1:-}" = "--purge" ]; then
   [ "${answer}" = "${NAMESPACE}" ] || { echo "Aborted."; exit 1; }
   ${KUBECTL} delete namespace "${NAMESPACE}"
 else
+  ${KUBECTL} -n "${NAMESPACE}" delete ingress/nifi ingress/nifi-http-redirect \
+    middleware.traefik.io/redirect-https serverstransport.traefik.io/nifi-insecure --ignore-not-found 2>/dev/null || true
   ${KUBECTL} -n "${NAMESPACE}" delete deployment/nifi service/nifi service/nifi-mcp --ignore-not-found
   echo "Deployment removed. Data (PVC nifi-data) and the Secret were kept; use --purge to delete them."
 fi
