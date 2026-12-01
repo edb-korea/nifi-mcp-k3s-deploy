@@ -9,7 +9,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-export KUBECTL="${KUBECTL:-sudo k3s kubectl}"
+# Absolute path: sudo's secure_path (RHEL/Rocky/AL) often omits /usr/local/bin, where k3s lives
+K3S_BIN="$(command -v k3s 2>/dev/null || echo /usr/local/bin/k3s)"
+export KUBECTL="${KUBECTL:-sudo ${K3S_BIN} kubectl}"
 
 echo "=== 1/3 build image on this VM ==="
 ./scripts/build-on-vm.sh

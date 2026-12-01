@@ -32,4 +32,4 @@ fi
 echo ">> copying ${TAR} to ${target}"
 scp ${SSH_OPTS:-} "${TAR}" "${target}:/tmp/nifipilot-plus-image.tar"
 echo ">> importing into k3s containerd"
-ssh ${SSH_OPTS:-} "${target}" 'sudo k3s ctr images import /tmp/nifipilot-plus-image.tar && rm -f /tmp/nifipilot-plus-image.tar && sudo k3s ctr images ls | grep nifipilot-plus'
+ssh ${SSH_OPTS:-} "${target}" 'K="$(command -v k3s || echo /usr/local/bin/k3s)"; sudo "$K" ctr images import /tmp/nifipilot-plus-image.tar && rm -f /tmp/nifipilot-plus-image.tar && sudo "$K" ctr images ls | grep nifipilot-plus'
