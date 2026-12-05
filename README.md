@@ -110,7 +110,7 @@ Apple Silicon에서 amd64를 빌드하면 에뮬레이션이라 느립니다. �
 
 ### 정상 확인
 
-`verify.sh`에서 컨테이너 2개가 `ready`이고 `tools: 29  mode: readonly`와 `NiFi 2.11.0`이 출력되면 정상입니다.
+`verify.sh`에서 컨테이너 2개가 `ready`이고 `tools: 66  mode: full (write tools enabled)`와 `NiFi 2.11.0`이 출력되면 정상입니다.
 
 ### 접속
 
@@ -156,16 +156,49 @@ claude mcp add --transport http nifi http://localhost:8000/mcp
 - NiFi는 `Host` 헤더를 검사합니다. `deploy.sh`가 EC2 메타데이터에서 퍼블릭 IP를 읽어 `NIFI_WEB_PROXY_HOST`에 추가합니다. 도메인을 쓰거나 Elastic IP가 아닌 IP가 재시작 후 바뀌면 `NIFI_PUBLIC_HOST=<IP 또는 도메인>`을 주고 `deploy.sh`를 다시 실행하세요. 그렇지 않으면 400 `Invalid host header`가 납니다.
 - MCP 엔드포인트는 노출하지 않습니다. 위의 port-forward와 SSH 터널을 쓰세요.
 
-## 설정
+### 방법 C: Ansible
 
-기본은 **읽기 전용**입니다(쓰기/제어 도구는 등록되지 않아 모델에게 보이지 않음). 사이드카 환경변수는 `manifests/nifi-with-mcp.yaml`의 `mcp` 컨테이너에 있습니다.
+`ansible/`의 플레이북은 이 repo의 `manifests/`와 `scripts/`를 노드의 `/opt/nifi-mcp-k3s-deploy`에 복사하고, 방법 A와 같은 스크립트를 root로 실행합니다. 순서는 다음과 같습니다.
+
+1. 사전 점검: k3s 설치와 노드 `Ready` 확인
+2. 사이드카 이미지 빌드(`build-on-vm.sh`): containerd에 이미지가 없을 때만 실행하며, docker와 podman이 둘 다 없으면 git과 podman을 설치합니다.
+3. 배포(`deploy.sh`): Secret, JDBC 드라이버, NiFi + MCP, Ingress
+4. 검증(`verify.sh`)
+
+k3s는 미리 설치되어 있어야 합니다.
+
+```bash
+cd ansible
+cp inventory.example.yml inventory.yml                               # 호스트 설정
+cp group_vars/nifi/vault.example.yml group_vars/nifi/vault.yml       # nifi_password 입력(12자 이상)
+ansible-vault encrypt group_vars/nifi/vault.yml
+ansible-playbook site.yml --ask-vault-pass
+```
+
+다시 실행해도 안전합니다. 매니페스트, 드라이버 목록, 비밀번호 중 하나가 바뀔 때만 Pod가 재시작됩니다. 주요 변수(`roles/nifi_k3s/defaults/main.yml`):
 
 | 변수 | 기본값 | 설명 |
 |---|---|---|
-| `MCP_MODE` | `readonly` | `full`이면 쓰기/제어 도구 37개 추가(총 66개) |
+| `nifi_password` | (필수) | NiFi 비밀번호, vault에 보관 |
+| `nifi_mcp_mode` | `full` | `full`(쓰기 도구 포함) / `readonly` |
+| `nifi_jdbc_mirror` | `""` | 인터넷이 없을 때 Maven 미러 URL(`https://repo1.maven.org/maven2` 대신 사용) |
+| `nifi_public_host` | `""` | Ingress 주소(비우면 EC2 메타데이터의 퍼블릭 IP) |
+| `nifi_ingress` | `true` | Traefik Ingress 적용 여부 |
+| `nifipilot_ref` | `main` | 사이드카 소스 브랜치/태그/SHA |
+| `nifi_rebuild_image` | `false` | `true`면 이미지를 다시 빌드하고 재시작 |
+
+## 설정
+
+기본은 **쓰기 가능(`full`)**입니다. `readonly`로 바꾸면 쓰기/제어 도구가 등록되지 않아 모델에게 보이지 않습니다. 사이드카 환경변수는 `manifests/nifi-with-mcp.yaml`의 `mcp` 컨테이너에 있습니다.
+
+| 변수 | 기본값 | 설명 |
+|---|---|---|
+| `MCP_MODE` | `full` | `full`은 쓰기/제어 도구 37개 포함(총 66개), `readonly`는 조회 도구 29개만 |
 | `MCP_TOOLSETS` | `all` | `core,flow,services,parameters,ports,guides` 중 일부만 노출 |
 | `MCP_DRY_RUN` | `false` | `true`면 쓰기 도구가 실행하지 않고 "무엇을 할지"만 보고 |
 | `NIFI_VERIFY_SSL` | `false` | NiFi의 자체 서명 인증서 때문에 `false` |
+
+`deploy.sh`를 실행할 때 `MCP_MODE=readonly`를 주면 매니페스트를 고치지 않아도 그 값으로 배포됩니다(Ansible은 `nifi_mcp_mode`).
 
 적용된 Deployment를 직접 바꾸는 방법(매니페스트를 고치고 `deploy.sh`를 다시 실행해도 됩니다):
 
@@ -175,6 +208,26 @@ sudo k3s kubectl -n nifi set env deploy/nifi -c mcp MCP_MODE=readonly  # 다시 
 ```
 
 > `set env`를 쓰면 NiFi도 함께 재시작됩니다(같은 Pod). `full` 모드는 에이전트가 플로우를 삭제·수정할 수 있으므로, 먼저 `MCP_DRY_RUN=true`로 확인하세요.
+
+## JDBC 드라이버
+
+`deploy.sh`가 아래 드라이버를 NiFi에 넣습니다. Pod가 시작될 때 init 컨테이너 `jdbc-drivers`가 `manifests/jdbc-drivers.yaml`의 목록대로 Maven Central에서 받아 SHA-256을 확인하고 PVC(`nifi-data`의 `jdbc-drivers`)에 저장합니다. 이미 받은 파일은 다시 받지 않습니다.
+
+| DB | Database Driver Location(s) | Database Driver Class Name | URL 예 |
+|---|---|---|---|
+| PostgreSQL / WarehousePG / EDB | `/opt/nifi/nifi-current/jdbc/postgresql.jar` | `org.postgresql.Driver` | `jdbc:postgresql://host:5432/db` |
+| MySQL | `/opt/nifi/nifi-current/jdbc/mysql.jar` | `com.mysql.cj.jdbc.Driver` | `jdbc:mysql://host:3306/db` |
+| MariaDB | `/opt/nifi/nifi-current/jdbc/mariadb.jar` | `org.mariadb.jdbc.Driver` | `jdbc:mariadb://host:3306/db` |
+| Oracle | `/opt/nifi/nifi-current/jdbc/ojdbc17.jar,/opt/nifi/nifi-current/jdbc/orai18n.jar` | `oracle.jdbc.OracleDriver` | `jdbc:oracle:thin:@//host:1521/service` |
+| SQL Server | `/opt/nifi/nifi-current/jdbc/mssql.jar` | `com.microsoft.sqlserver.jdbc.SQLServerDriver` | `jdbc:sqlserver://host:1433;databaseName=db;encrypt=false` |
+| ClickHouse | `/opt/nifi/nifi-current/jdbc/clickhouse.jar` | `com.clickhouse.jdbc.ClickHouseDriver` | `jdbc:clickhouse://host:8123/db` |
+| Db2 | `/opt/nifi/nifi-current/jdbc/db2.jar` | `com.ibm.db2.jcc.DB2Driver` | `jdbc:db2://host:50000/db` |
+
+- 파일 이름에 버전이 없어서 드라이버를 올려도 플로우 설정을 바꿀 필요가 없습니다. 설치된 버전은 `/opt/nifi/nifi-current/jdbc/DRIVERS.txt`에 있습니다.
+- `orai18n.jar`는 KO16MSWIN949 같은 UTF-8이 아닌 Oracle 문자셋에 필요합니다.
+- **드라이버 추가/버전 변경**: `manifests/jdbc-drivers.yaml`에 `이름 URL sha256` 한 줄을 넣거나 고치고 `deploy.sh`를 다시 실행합니다(목록이 바뀌면 Pod가 재시작됨). 목록에서 뺀 JAR는 삭제됩니다.
+- **인터넷이 없는 VM**: URL을 내부 미러(Nexus/Artifactory)로 바꾸세요. 받기에 실패하면 경고만 남기고 NiFi는 그대로 뜹니다. 확인: `$K logs deploy/nifi -c jdbc-drivers`
+- 라이선스: MySQL Connector/J는 GPLv2(+FOSS 예외), Oracle은 Free Use Terms, Db2는 IBM 라이선스입니다. 이 repo에는 JAR가 없고, 배포할 때 각 배포처에서 받습니다.
 
 ## 배포 상태 확인
 
@@ -306,14 +359,16 @@ sudo /usr/local/bin/k3s kubectl -n kube-system logs deploy/traefik --tail 50   #
 
 | 경로 | 역할 |
 |---|---|
-| `manifests/nifi-with-mcp.yaml` | Namespace, PVC, Deployment(NiFi + MCP 사이드카), Service 2개 |
+| `manifests/nifi-with-mcp.yaml` | Namespace, PVC, Deployment(JDBC 드라이버 init 컨테이너 + NiFi + MCP 사이드카), Service 2개 |
+| `manifests/jdbc-drivers.yaml` | NiFi에 넣을 JDBC 드라이버 목록(URL, SHA-256)과 설치 스크립트 (ConfigMap) |
 | `manifests/nifi-ingress.yaml` | Traefik Ingress: `https://<퍼블릭 IP>/nifi`, HTTP→HTTPS 리다이렉트 (MCP는 노출 안 함) |
+| `ansible/` | Ansible 배포(방법 C): `site.yml`, 역할 `nifi_k3s`, 인벤토리/vault 예시 |
 | `scripts/bootstrap-on-vm.sh` | **VM에서** 빌드 + 배포 + 검증을 한 번에 (방법 A) |
 | `scripts/build-on-vm.sh` | **VM에서** nifipilot-plus를 clone·빌드(Docker/Podman)하고 k3s containerd에 임포트 |
 | `scripts/build-image.sh` | 작업 PC에서 사이드카 이미지를 빌드해 `dist/*.tar`로 저장 (방법 B) |
 | `scripts/push-image.sh` | 작업 PC에서 VM으로 복사하고 k3s containerd에 임포트 (방법 B) |
-| `scripts/deploy.sh` | 네임스페이스와 Secret 생성, 매니페스트 적용, 기동 대기 |
-| `scripts/verify.sh` | 컨테이너 상태 확인과 사이드카 안에서 MCP 호출 |
+| `scripts/deploy.sh` | 네임스페이스와 Secret 생성, JDBC 드라이버 목록과 매니페스트 적용, 기동 대기 |
+| `scripts/verify.sh` | 컨테이너 상태 확인, 사이드카 안에서 MCP 호출, JDBC 드라이버 확인 |
 | `scripts/uninstall.sh` | 삭제 (`--purge`는 데이터까지) |
 
 ## 라이선스

@@ -38,9 +38,27 @@ spec:
     metadata:
       labels:
         app: nifi
+      annotations:
+        # scripts/deploy.sh puts the SHA-256 of manifests/jdbc-drivers.yaml here, so a changed
+        # driver list restarts the Pod (a ConfigMap change alone does not)
+        nifi.edb-korea/jdbc-drivers-checksum: "none"
     spec:
       securityContext:
         fsGroup: 1000 # NiFi runs as uid 1000
+      initContainers:
+        # Download the JDBC drivers listed in manifests/jdbc-drivers.yaml into the PVC
+        - name: jdbc-drivers
+          image: apache/nifi:2.11.0 # same image as NiFi: already pulled, has curl + sha256sum
+          command: ["sh", "/config/install.sh"]
+          securityContext:
+            runAsUser: 1000
+            allowPrivilegeEscalation: false
+          resources:
+            requests: {cpu: "50m", memory: "64Mi"}
+            limits: {memory: "256Mi"}
+          volumeMounts:
+            - {name: data, mountPath: /drivers, subPath: jdbc-drivers}
+            - {name: jdbc-config, mountPath: /config, readOnly: true}
       containers:
         - name: nifi
           image: apache/nifi:2.11.0
@@ -93,6 +111,8 @@ spec:
             - {name: data, mountPath: /opt/nifi/nifi-current/content_repository, subPath: content_repository}
             - {name: data, mountPath: /opt/nifi/nifi-current/provenance_repository, subPath: provenance_repository}
             - {name: data, mountPath: /opt/nifi/nifi-current/state, subPath: state}
+            # JDBC drivers: Database Driver Location(s) = /opt/nifi/nifi-current/jdbc/<name>.jar
+            - {name: data, mountPath: /opt/nifi/nifi-current/jdbc, subPath: jdbc-drivers, readOnly: true}
 
         # ---- sidecar: MCP server ------------------------------------------------------------
         - name: mcp
@@ -113,7 +133,7 @@ spec:
             - name: NIFI_VERIFY_SSL
               value: "false" # NiFi's generated certificate is self-signed
             - name: MCP_MODE
-              value: "readonly" # "full" enables the 37 write/control tools
+              value: "full" # full | readonly (readonly hides the 37 write/control tools); deploy.sh MCP_MODE
             - name: MCP_TOOLSETS
               value: "all"
             - name: MCP_DRY_RUN
@@ -140,6 +160,9 @@ spec:
             claimName: nifi-data
         - name: tmp
           emptyDir: {}
+        - name: jdbc-config
+          configMap:
+            name: nifi-jdbc-drivers
 ---
 apiVersion: v1
 kind: Service

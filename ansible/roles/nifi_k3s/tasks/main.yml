@@ -1,0 +1,150 @@
+---
+# ---------- 1. pre-flight ----------
+- name: Check required variables
+  ansible.builtin.assert:
+    that:
+      - nifi_password is defined
+      - nifi_password | length >= 12
+      - nifi_mcp_mode in ['full', 'readonly']
+    fail_msg: >-
+      nifi_password (min 12 chars, keep it in ansible-vault) is required and nifi_mcp_mode
+      must be 'full' or 'readonly'.
+    quiet: true
+  no_log: true
+
+- name: Check that k3s is installed
+  ansible.builtin.stat:
+    path: "{{ nifi_k3s_bin }}"
+  register: _nifi_k3s
+
+- name: Fail when k3s is missing
+  ansible.builtin.fail:
+    msg: "{{ nifi_k3s_bin }} not found. Install k3s first (curl -sfL https://get.k3s.io | sh -) or set nifi_k3s_bin."
+  when: not _nifi_k3s.stat.exists
+
+- name: Check that the k3s node is Ready
+  ansible.builtin.command: "{{ nifi_k3s_bin }} kubectl get nodes --no-headers"
+  register: _nifi_nodes
+  changed_when: false
+  failed_when: _nifi_nodes.rc != 0 or ' Ready ' not in (_nifi_nodes.stdout + ' ')
+
+# ---------- 2. files ----------
+- name: Create {{ nifi_deploy_dir }}
+  ansible.builtin.file:
+    path: "{{ nifi_deploy_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Copy manifests and scripts
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../{{ item }}"
+    dest: "{{ nifi_deploy_dir }}/"
+    owner: root
+    group: root
+    mode: preserve
+  loop:
+    - manifests
+    - scripts
+
+# ---------- 3. sidecar image ----------
+- name: Check whether the sidecar image is in k3s containerd
+  ansible.builtin.shell: "{{ nifi_k3s_bin }} ctr images ls -q | grep -qF '{{ nifi_mcp_image }}'"
+  register: _nifi_image
+  changed_when: false
+  failed_when: false
+
+- name: Check for an image builder (docker / podman) and git
+  ansible.builtin.shell: |
+    for b in docker podman; do command -v "$b" >/dev/null 2>&1 && { echo "$b"; break; }; done
+    command -v git >/dev/null 2>&1 || echo "no-git"
+  register: _nifi_tools
+  changed_when: false
+  when: _nifi_image.rc != 0 or nifi_rebuild_image | bool
+
+- name: Install git and podman
+  ansible.builtin.package:
+    name: >-
+      {{ (['git'] if 'no-git' in _nifi_tools.stdout_lines else [])
+         + (['podman'] if not (_nifi_tools.stdout_lines | intersect(['docker', 'podman'])) else []) }}
+    state: present
+  when:
+    - _nifi_tools is not skipped
+    - nifi_install_build_tools | bool
+    - "'no-git' in _nifi_tools.stdout_lines or not (_nifi_tools.stdout_lines | intersect(['docker', 'podman']))"
+
+- name: Build the sidecar image and import it into k3s (build-on-vm.sh, takes a few minutes)
+  ansible.builtin.command: "{{ nifi_deploy_dir }}/scripts/build-on-vm.sh"
+  environment:
+    NIFIPILOT_REPO: "{{ nifipilot_repo }}"
+    NIFIPILOT_REF: "{{ nifipilot_ref }}"
+    MCP_IMAGE: "{{ nifi_mcp_image }}"
+    K3S_CTR: "{{ nifi_k3s_bin }} ctr"
+    WORKDIR: /var/cache/nifi-mcp-k3s
+  register: _nifi_build
+  when: _nifi_image.rc != 0 or nifi_rebuild_image | bool
+
+# ---------- 4. deploy (namespace, Secret, JDBC drivers, NiFi + MCP, Ingress) ----------
+- name: Check whether NiFi is already deployed
+  ansible.builtin.command: "{{ nifi_k3s_bin }} kubectl -n nifi get deploy nifi -o name"
+  register: _nifi_existing
+  changed_when: false
+  failed_when: false
+
+- name: Deploy NiFi + MCP sidecar + JDBC drivers (deploy.sh)
+  ansible.builtin.command: "{{ nifi_deploy_dir }}/scripts/deploy.sh"
+  args:
+    chdir: "{{ nifi_deploy_dir }}"
+  environment:
+    KUBECTL: "{{ nifi_k3s_bin }} kubectl"
+    K3S_CTR: "{{ nifi_k3s_bin }} ctr"
+    NIFI_USERNAME: "{{ nifi_username }}"
+    NIFI_PASSWORD: "{{ nifi_password }}"
+    MCP_IMAGE: "{{ nifi_mcp_image }}"
+    MCP_MODE: "{{ nifi_mcp_mode }}"
+    JDBC_MIRROR: "{{ nifi_jdbc_mirror }}"
+    INGRESS: "{{ '1' if nifi_ingress | bool else '0' }}"
+    NIFI_PUBLIC_HOST: "{{ nifi_public_host }}"
+    ROLLOUT_TIMEOUT: "{{ nifi_rollout_timeout }}"
+  register: _nifi_deploy
+  no_log: true # the environment holds the password
+  failed_when: false
+  # "namespace/nifi configured" is printed on every run; anything else configured/created is a change
+  changed_when: _nifi_deploy.stdout is regex('^(?!namespace/).*(configured|created)$', multiline=True)
+
+- name: deploy.sh output
+  ansible.builtin.debug:
+    msg: "{{ (_nifi_deploy.stdout_lines | default([])) + (_nifi_deploy.stderr_lines | default([])) }}"
+
+- name: Fail when deploy.sh failed
+  ansible.builtin.fail:
+    msg: "deploy.sh exited with {{ _nifi_deploy.rc }} (see the output above)"
+  when: _nifi_deploy.rc != 0
+
+# A rebuilt image with the same tag is not picked up by a running Pod
+- name: Restart NiFi to use the rebuilt sidecar image
+  ansible.builtin.shell: |
+    {{ nifi_k3s_bin }} kubectl -n nifi rollout restart deploy/nifi
+    {{ nifi_k3s_bin }} kubectl -n nifi rollout status deploy/nifi --timeout={{ nifi_rollout_timeout }}
+  when:
+    - _nifi_build is changed
+    - _nifi_existing.rc == 0
+
+# ---------- 5. verify ----------
+- name: Verify NiFi, MCP sidecar and JDBC drivers (verify.sh)
+  ansible.builtin.command: "{{ nifi_deploy_dir }}/scripts/verify.sh"
+  environment:
+    KUBECTL: "{{ nifi_k3s_bin }} kubectl"
+  register: _nifi_verify
+  # right after a rollout NiFi may still be finishing its start-up
+  retries: 20
+  delay: 15
+  until: _nifi_verify.rc == 0
+  changed_when: false
+  when: nifi_run_verify | bool
+
+- name: verify.sh output
+  ansible.builtin.debug:
+    var: _nifi_verify.stdout_lines
+  when: nifi_run_verify | bool

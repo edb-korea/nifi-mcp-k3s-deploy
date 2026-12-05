@@ -12,6 +12,10 @@
 #   NIFI_PUBLIC_HOST  public IP or DNS name used in the browser (default: EC2 public IPv4 from
 #                     instance metadata, if available). Added to NiFi's allowed Host headers.
 #   INGRESS=0         do not apply the Ingress
+#
+#   MCP_MODE          full (default, write tools enabled) | readonly
+#   JDBC_MIRROR       Maven repository that replaces https://repo1.maven.org/maven2 in
+#                     manifests/jdbc-drivers.yaml (offline VM: Nexus/Artifactory mirror)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -21,6 +25,9 @@ USERNAME="${NIFI_USERNAME:-admin}"
 MCP_IMAGE="${MCP_IMAGE:-nifipilot-plus:0.1.0}"
 TIMEOUT="${ROLLOUT_TIMEOUT:-15m}"
 INGRESS="${INGRESS:-1}"
+MCP_MODE="${MCP_MODE:-full}"
+JDBC_MIRROR="${JDBC_MIRROR:-}"
+case "${MCP_MODE}" in full|readonly) ;; *) echo "MCP_MODE must be 'full' or 'readonly'." >&2; exit 1 ;; esac
 
 if [ -z "${NIFI_PASSWORD:-}" ]; then
   read -r -s -p "NiFi password for '${USERNAME}' (min 12 chars): " NIFI_PASSWORD
@@ -83,9 +90,16 @@ printf 'username=%s\npassword=%s\n' "${USERNAME}" "${NIFI_PASSWORD}" > "${env_fi
 ${KUBECTL} -n "${NAMESPACE}" create secret generic nifi-credentials \
   --from-env-file="${env_file}" --dry-run=client -o yaml | ${KUBECTL} apply -f -
 
-echo ">> applying manifests (sidecar image: ${MCP_IMAGE}, public host: ${PUBLIC_HOST:-none})"
+echo ">> JDBC driver list (manifests/jdbc-drivers.yaml${JDBC_MIRROR:+, mirror ${JDBC_MIRROR}})"
+drivers_yaml="$(sed -e "s|https://repo1.maven.org/maven2|${JDBC_MIRROR:-https://repo1.maven.org/maven2}|" manifests/jdbc-drivers.yaml)"
+printf '%s\n' "${drivers_yaml}" | ${KUBECTL} apply -f -
+drivers_sum="$(printf '%s\n' "${drivers_yaml}" | sha256sum | cut -c1-16)"
+
+echo ">> applying manifests (sidecar image: ${MCP_IMAGE}, MCP mode: ${MCP_MODE}, public host: ${PUBLIC_HOST:-none})"
 sed -e "s|image: nifipilot-plus:0.1.0|image: ${MCP_IMAGE}|" \
     -e "s|value: \"localhost:8443,|value: \"${extra_hosts}localhost:8443,|" \
+    -e "s|jdbc-drivers-checksum: \"none\"|jdbc-drivers-checksum: \"${drivers_sum}\"|" \
+    -e "/name: MCP_MODE/{n;s|value: \"[a-z]*\"|value: \"${MCP_MODE}\"|}" \
     manifests/nifi-with-mcp.yaml | ${KUBECTL} apply -f -
 if [ "${INGRESS}" != "0" ]; then
   echo ">> applying Ingress (Traefik)"

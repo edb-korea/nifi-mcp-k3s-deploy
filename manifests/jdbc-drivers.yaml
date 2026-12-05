@@ -1,0 +1,65 @@
+# JDBC drivers for NiFi (DBCPConnectionPool, ExecuteSQL, PutDatabaseRecord ...).
+#
+# The init container "jdbc-drivers" in nifi-with-mcp.yaml reads drivers.txt, downloads every
+# listed JAR into the nifi-data PVC (subPath jdbc-drivers) and checks its SHA-256. NiFi sees
+# them read-only at /opt/nifi/nifi-current/jdbc/<name>.jar. The file names have no version, so
+# a flow's "Database Driver Location(s)" keeps working after a driver upgrade.
+#
+# - JARs already on the PVC with the right checksum are not downloaded again.
+# - JARs on the PVC that are no longer listed are deleted.
+# - A failed download or a checksum mismatch is logged as WARN and skipped; NiFi still starts
+#   (an older copy of that JAR, if any, stays). Check: kubectl -n nifi logs deploy/nifi -c jdbc-drivers
+# - Offline VM: point the URL at a mirror (Nexus/Artifactory) or a file:// path the init
+#   container can read. Behind a proxy: set HTTPS_PROXY on the init container.
+#
+# Change a version: update URL + sha256 here and run scripts/deploy.sh (it restarts the Pod
+# when this file changes). Get the checksum with: curl -sL <url> | sha256sum
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nifi-jdbc-drivers
+  namespace: nifi
+data:
+  # <file name>  <url>  <sha256>
+  drivers.txt: |
+    postgresql  https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.15/postgresql-42.7.15.jar  9776fca62dfc84f312d5c1aff9791f6f3cf56d518a8eca4a3a8dca7a95ef8881
+    mysql       https://repo1.maven.org/maven2/com/mysql/mysql-connector-j/26.10.0/mysql-connector-j-26.10.0.jar  cef70caf532833c9ab8f41f74773ce22c08bf503fad215c9c2ee1e9db87e759e
+    mariadb     https://repo1.maven.org/maven2/org/mariadb/jdbc/mariadb-java-client/3.5.11/mariadb-java-client-3.5.11.jar  42604178b9e57ec08ee0035079961516f086e455d0141f0b22c6eff29fb2fff4
+    ojdbc17     https://repo1.maven.org/maven2/com/oracle/database/jdbc/ojdbc17/23.26.4.0.0/ojdbc17-23.26.4.0.0.jar  2ba32dbf0a3a51f5690416c1225f26a5f9c190589bf9a23c8c1b54b9aaef167e
+    orai18n     https://repo1.maven.org/maven2/com/oracle/database/nls/orai18n/23.26.4.0.0/orai18n-23.26.4.0.0.jar  684a2e3469cdfdf96275ebe0d548b5366d8ec511de1ba36b13920d7afe0b084b
+    mssql       https://repo1.maven.org/maven2/com/microsoft/sqlserver/mssql-jdbc/13.6.3.jre11/mssql-jdbc-13.6.3.jre11.jar  68d62bf746aebd53379d85d98dcf52f71c1ea959341f3e649bd15eedd43964a6
+    clickhouse  https://repo1.maven.org/maven2/com/clickhouse/clickhouse-jdbc/0.11.3/clickhouse-jdbc-0.11.3-all.jar  23ec70e651d69b6e761a1a3fed2fcff749c99a97c39696087d7ca8177ef2a2a2
+    db2         https://repo1.maven.org/maven2/com/ibm/db2/jcc/12.1.5.0/jcc-12.1.5.0.jar  04150111a29370247d162c3f05b8e938bf1314f19a63ad9a5302d88dd478e8e8
+
+  install.sh: |
+    #!/bin/sh
+    # Runs in the init container (apache/nifi image: curl + GNU sha256sum), uid 1000.
+    set -u
+    cd /drivers
+    keep=" "
+    failed=0
+    while read -r name url sha; do
+      case "${name}" in ''|\#*) continue ;; esac
+      jar="${name}.jar"
+      keep="${keep}${jar} "
+      if [ -f "${jar}" ] && echo "${sha}  ${jar}" | sha256sum --check --status; then
+        echo "ok        ${jar}"
+        continue
+      fi
+      rm -f "${jar}.tmp"
+      if ! curl -fsSL --retry 3 --connect-timeout 10 --max-time 600 -o "${jar}.tmp" "${url}"; then
+        echo "WARN      ${jar}: download failed (${url})"; rm -f "${jar}.tmp"; failed=1; continue
+      fi
+      if ! echo "${sha}  ${jar}.tmp" | sha256sum --check --status; then
+        echo "WARN      ${jar}: SHA-256 mismatch, not installed (${url})"; rm -f "${jar}.tmp"; failed=1; continue
+      fi
+      mv -f "${jar}.tmp" "${jar}"
+      echo "installed ${jar}  <- ${url}"
+    done < /config/drivers.txt
+    for f in *.jar; do
+      [ -e "${f}" ] || continue
+      case "${keep}" in *" ${f} "*) ;; *) rm -f "${f}"; echo "removed   ${f} (not listed)" ;; esac
+    done
+    cp /config/drivers.txt /drivers/DRIVERS.txt
+    [ "${failed}" = 0 ] || echo "WARN some drivers are missing or outdated; NiFi starts anyway"
+    exit 0
