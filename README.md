@@ -213,6 +213,45 @@ sudo k3s kubectl -n nifi set env deploy/nifi -c mcp MCP_MODE=readonly  # 다시 
 
 `deploy.sh`가 아래 드라이버를 NiFi에 넣습니다. Pod가 시작될 때 init 컨테이너 `jdbc-drivers`가 `manifests/jdbc-drivers.yaml`의 목록대로 Maven Central에서 받아 SHA-256을 확인하고 PVC(`nifi-data`의 `jdbc-drivers`)에 저장합니다. 이미 받은 파일은 다시 받지 않습니다.
 
+### 설치 위치
+
+| 위치 | 경로 | 용도 |
+|---|---|---|
+| NiFi 컨테이너 안 (읽기 전용) | `/opt/nifi/nifi-current/jdbc/` | NiFi의 **Database Driver Location(s)**에 쓰는 경로 |
+| PVC | `nifi-data`의 `jdbc-drivers` 폴더 | 실제 저장 위치. Pod를 재시작하거나 다시 만들어도 유지 |
+| k3s 호스트 (local-path) | `/var/lib/rancher/k3s/storage/pvc-<UID>_nifi_nifi-data/jdbc-drivers/` | VM에서 파일을 직접 볼 때. `<UID>`는 PVC마다 다름 |
+
+```
+/opt/nifi/nifi-current/jdbc/
+├── postgresql.jar    # PostgreSQL / WarehousePG / EDB      (42.7.15)
+├── mysql.jar         # MySQL Connector/J                   (26.10.0)
+├── mariadb.jar       # MariaDB Connector/J                 (3.5.11)
+├── ojdbc17.jar       # Oracle                              (23.26.4.0.0)
+├── orai18n.jar       # Oracle 다국어 문자셋 (KO16MSWIN949 등) (23.26.4.0.0)
+├── mssql.jar         # SQL Server                          (13.6.3.jre11)
+├── clickhouse.jar    # ClickHouse (-all, 의존성 포함)        (0.11.3)
+├── db2.jar           # IBM Db2 (jcc)                       (12.1.5.0)
+└── DRIVERS.txt       # 설치된 목록 (이름, 다운로드 URL, SHA-256)
+```
+
+버전은 `manifests/jdbc-drivers.yaml` 기준입니다. 확인하는 방법:
+
+```bash
+K="sudo /usr/local/bin/k3s kubectl -n nifi"
+$K exec deploy/nifi -c nifi -- ls -la /opt/nifi/nifi-current/jdbc        # NiFi 안에서 본 파일
+$K exec deploy/nifi -c nifi -- cat /opt/nifi/nifi-current/jdbc/DRIVERS.txt
+$K logs deploy/nifi -c jdbc-drivers                                       # 설치 로그 (installed / ok / WARN)
+# 호스트의 실제 경로
+pv=$($K get pvc nifi-data -o jsonpath='{.spec.volumeName}')
+sudo ls -la /var/lib/rancher/k3s/storage/${pv}_nifi_nifi-data/jdbc-drivers/
+```
+
+`./scripts/verify.sh`도 마지막에 드라이버 목록을 확인합니다.
+
+### NiFi에서 사용
+
+DBCPConnectionPool(또는 DBCPConnectionPoolLookup, HikariCPConnectionPool) 컨트롤러 서비스에 아래 값을 넣습니다.
+
 | DB | Database Driver Location(s) | Database Driver Class Name | URL 예 |
 |---|---|---|---|
 | PostgreSQL / WarehousePG / EDB | `/opt/nifi/nifi-current/jdbc/postgresql.jar` | `org.postgresql.Driver` | `jdbc:postgresql://host:5432/db` |
@@ -222,6 +261,8 @@ sudo k3s kubectl -n nifi set env deploy/nifi -c mcp MCP_MODE=readonly  # 다시 
 | SQL Server | `/opt/nifi/nifi-current/jdbc/mssql.jar` | `com.microsoft.sqlserver.jdbc.SQLServerDriver` | `jdbc:sqlserver://host:1433;databaseName=db;encrypt=false` |
 | ClickHouse | `/opt/nifi/nifi-current/jdbc/clickhouse.jar` | `com.clickhouse.jdbc.ClickHouseDriver` | `jdbc:clickhouse://host:8123/db` |
 | Db2 | `/opt/nifi/nifi-current/jdbc/db2.jar` | `com.ibm.db2.jcc.DB2Driver` | `jdbc:db2://host:50000/db` |
+
+### 참고
 
 - 파일 이름에 버전이 없어서 드라이버를 올려도 플로우 설정을 바꿀 필요가 없습니다. 설치된 버전은 `/opt/nifi/nifi-current/jdbc/DRIVERS.txt`에 있습니다.
 - `orai18n.jar`는 KO16MSWIN949 같은 UTF-8이 아닌 Oracle 문자셋에 필요합니다.
