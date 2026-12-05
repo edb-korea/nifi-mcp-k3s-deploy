@@ -1,0 +1,2 @@
+# Copy to vault.yml (git-ignored) and encrypt: ansible-vault encrypt group_vars/nifi/vault.yml
+nifi_password: "change-me-min-12-chars"

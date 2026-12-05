@@ -2,3 +2,5 @@ dist/
 *.tar
 *.tar.gz
 .env
+ansible/inventory.yml
+ansible/group_vars/*/vault.yml

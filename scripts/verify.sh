@@ -32,4 +32,14 @@ async def main():
 
 asyncio.run(main())
 PY
-echo ">> OK: NiFi and the MCP sidecar work together"
+echo ">> JDBC drivers in /opt/nifi/nifi-current/jdbc (manifests/jdbc-drivers.yaml)"
+${KUBECTL} -n "${NAMESPACE}" exec deploy/nifi -c nifi -- sh -c '
+  cd /opt/nifi/nifi-current/jdbc || exit 1
+  missing=0
+  while read -r name url sha; do
+    case "${name}" in ""|\#*) continue ;; esac
+    if [ -f "${name}.jar" ]; then echo "  ${name}.jar  <- ${url##*/}"; else echo "  MISSING ${name}.jar"; missing=1; fi
+  done < DRIVERS.txt
+  exit ${missing}' \
+  || { echo "Some JDBC drivers are missing: ${KUBECTL} -n ${NAMESPACE} logs deploy/nifi -c jdbc-drivers" >&2; exit 1; }
+echo ">> OK: NiFi, the MCP sidecar and the JDBC drivers work together"

@@ -1,0 +1,33 @@
+---
+# NiFi + nifipilot-plus MCP sidecar (+ JDBC drivers) on an existing k3s node.
+# The role copies this repo's manifests/ and scripts/ to the node and runs the same scripts
+# as the manual install (build-on-vm.sh, deploy.sh, verify.sh), as root.
+
+# NiFi single-user login. nifi_password is REQUIRED (min 12 chars) - keep it in ansible-vault.
+nifi_username: admin
+# nifi_password: "<vault>"
+
+# Where the repo files are copied on the node
+nifi_deploy_dir: /opt/nifi-mcp-k3s-deploy
+nifi_k3s_bin: /usr/local/bin/k3s
+
+# MCP sidecar: full = write/control tools enabled, readonly = query tools only
+nifi_mcp_mode: full
+nifi_mcp_image: nifipilot-plus:0.1.0
+
+# Sidecar image build (only when the image is not in k3s' containerd yet, or forced)
+nifipilot_repo: https://github.com/edb-korea/nifipilot-plus
+nifipilot_ref: main            # branch, tag or commit SHA
+nifi_rebuild_image: false      # true: rebuild and restart even if the image exists
+nifi_install_build_tools: true # install git + podman when neither docker nor podman exists
+
+# Ingress (Traefik): NiFi UI at https://<nifi_public_host>/nifi
+nifi_ingress: true
+nifi_public_host: ""           # empty: EC2 public IPv4 from instance metadata, if any
+
+# JDBC drivers (manifests/jdbc-drivers.yaml). Offline: Maven mirror that replaces
+# https://repo1.maven.org/maven2, e.g. https://nexus.example.com/repository/maven-central
+nifi_jdbc_mirror: ""
+
+nifi_rollout_timeout: 15m
+nifi_run_verify: true
